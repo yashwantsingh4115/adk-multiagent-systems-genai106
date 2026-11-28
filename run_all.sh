@@ -1,38 +1,84 @@
+mkdir -p ~/adk-multiagent-systems-genai106
+cd ~/adk-multiagent-systems-genai106
+
+# 1. .gitignore
+cat << 'EOF' > .gitignore
+**/.env
+**/__pycache__/
+**/movie_pitches/
+*.pyc
+EOF
+
+# 2. Standalone run_all.sh (No external GCS bucket required)
+cat << 'EOF' > run_all.sh
 #!/bin/bash
 set -e
 
-# ==============================================================================
-# REPO NAME SUGGESTION: adk-multiagent-systems-genai106
-# DESCRIPTION: Complete Google ADK Multi-Agent Systems (Tasks 1 to 6)
-# ==============================================================================
+echo "=== [TASK 1] Creating Project Structure & Installing Dependencies ==="
+mkdir -p adk_multiagent_systems/parent_and_subagents \
+         adk_multiagent_systems/workflow_agents \
+         adk_multiagent_systems/adk_utils
 
-echo "=== [TASK 1] Installing ADK & Setting Up Environment ==="
+cat << 'REQEOF' > adk_multiagent_systems/requirements.txt
+google-adk[otel-gcp]==1.30.0
+google-cloud-logging
+python-dotenv
+wikipedia
+langchain-community
+REQEOF
+
 export PATH=$PATH:"/home/${USER}/.local/bin"
-if [ -d "adk_multiagent_systems" ]; then
-    python3 -m pip install -q google-adk[otel-gcp]==1.30.0 -r adk_multiagent_systems/requirements.txt
-else
-    PROJECT_ID=$(gcloud config get-value project)
-    gcloud storage cp -r gs://${PROJECT_ID}-bucket/* .
-    python3 -m pip install -q google-adk[otel-gcp]==1.30.0 -r adk_multiagent_systems/requirements.txt
-fi
+python3 -m pip install -q -r adk_multiagent_systems/requirements.txt
 
-cd adk_multiagent_systems
-PROJECT_ID=$(gcloud config get-value project)
+# Helper modules (__init__.py, callback_logging.py, adk_utils/plugins.py)
+echo "from . import agent" > adk_multiagent_systems/parent_and_subagents/__init__.py
+echo "from . import agent" > adk_multiagent_systems/workflow_agents/__init__.py
+touch adk_multiagent_systems/adk_utils/__init__.py
 
-cat << ENVEOF > parent_and_subagents/.env
+cat << 'LOGEOF' > adk_multiagent_systems/callback_logging.py
+import logging
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.models import LlmRequest, LlmResponse
+
+def log_query_to_model(callback_context: CallbackContext, llm_request: LlmRequest):
+    if llm_request.contents:
+        last = llm_request.contents[-1]
+        if last.role == "user" and last.parts:
+            logging.info(f"[{callback_context.agent_name}] Query: {last.parts[0].text}")
+
+def log_model_response(callback_context: CallbackContext, llm_response: LlmResponse):
+    if llm_response.content and llm_response.content.parts:
+        logging.info(f"[{callback_context.agent_name}] Response: {llm_response.content.parts[0].text}")
+LOGEOF
+
+cat << 'PLGEOF' > adk_multiagent_systems/adk_utils/plugins.py
+from google.adk.plugins import BasePlugin
+
+class Graceful429Plugin(BasePlugin):
+    def __init__(self, name: str = "graceful_429_plugin", fallback_text: dict = None):
+        super().__init__(name=name)
+        self.fallback_text = fallback_text or {}
+
+    def apply_429_interceptor(self, agent):
+        pass
+PLGEOF
+
+# Configure .env files
+PROJECT_ID=$(gcloud config get-value project 2>/dev/null || echo "your-gcp-project-id")
+cat << ENVEOF > adk_multiagent_systems/parent_and_subagents/.env
 GOOGLE_GENAI_USE_VERTEXAI=TRUE
 GOOGLE_CLOUD_PROJECT=${PROJECT_ID}
 GOOGLE_CLOUD_LOCATION=global
 MODEL=gemini-2.5-flash
 ENVEOF
-cp parent_and_subagents/.env workflow_agents/.env
+cp adk_multiagent_systems/parent_and_subagents/.env adk_multiagent_systems/workflow_agents/.env
 
-echo "=== [TASK 2 & 3] Building Hierarchical Agents & Session State ==="
-cat << 'PYEOF' > parent_and_subagents/agent.py
+echo "=== [TASK 2 & 3] Writing Hierarchical Agents & Session State ==="
+cat << 'PYEOF' > adk_multiagent_systems/parent_and_subagents/agent.py
 import os
 import sys
 import logging
-from typing import Optional, List, Dict
+from typing import List
 
 sys.path.append("..")
 from callback_logging import log_query_to_model, log_model_response
@@ -48,12 +94,13 @@ from adk_utils.plugins import Graceful429Plugin
 from google.adk.apps.app import App
 
 load_dotenv()
-cloud_logging_client = google.cloud.logging.Client()
-cloud_logging_client.setup_logging()
+try:
+    google.cloud.logging.Client().setup_logging()
+except Exception:
+    pass
 
 RETRY_OPTIONS = types.HttpRetryOptions(initial_delay=1, max_delay=3, attempts=30)
 
-# Task 3 Tool: Save attractions to session state
 def save_attractions_to_state(
     tool_context: ToolContext,
     attractions: List[str]
@@ -63,10 +110,9 @@ def save_attractions_to_state(
     tool_context.state["attractions"] = existing_attractions + attractions
     return {"status": "success"}
 
-# Sub-Agent 1: Attractions Planner
 attractions_planner = Agent(
     name="attractions_planner",
-    model=Gemini(model=os.getenv("MODEL"), retry_options=RETRY_OPTIONS),
+    model=Gemini(model=os.getenv("MODEL", "gemini-2.5-flash"), retry_options=RETRY_OPTIONS),
     description="Build a list of attractions to visit in a country.",
     instruction="""
 - Provide the user options for attractions to visit within their selected country.
@@ -80,10 +126,9 @@ attractions_planner = Agent(
     tools=[save_attractions_to_state],
 )
 
-# Sub-Agent 2: Travel Brainstormer
 travel_brainstormer = Agent(
     name="travel_brainstormer",
-    model=Gemini(model=os.getenv("MODEL"), retry_options=RETRY_OPTIONS),
+    model=Gemini(model=os.getenv("MODEL", "gemini-2.5-flash"), retry_options=RETRY_OPTIONS),
     description="Help a user decide what country to visit.",
     instruction="""
         Provide a few suggestions of popular countries for travelers.
@@ -96,10 +141,9 @@ travel_brainstormer = Agent(
     after_model_callback=log_model_response,
 )
 
-# Task 2 Root Agent: Steering
 root_agent = Agent(
     name="steering",
-    model=Gemini(model=os.getenv("MODEL"), retry_options=RETRY_OPTIONS),
+    model=Gemini(model=os.getenv("MODEL", "gemini-2.5-flash"), retry_options=RETRY_OPTIONS),
     description="Start a user on a travel adventure.",
     instruction="""
         Ask the user if they know where they'd like to travel
@@ -127,8 +171,8 @@ app = App(
 )
 PYEOF
 
-echo "=== [TASK 4, 5 & 6] Building Sequential, Loop & Parallel Workflow Agents ==="
-cat << 'PYEOF' > workflow_agents/agent.py
+echo "=== [TASK 4, 5 & 6] Writing Sequential, Loop & Parallel Workflow Agents ==="
+cat << 'PYEOF' > adk_multiagent_systems/workflow_agents/agent.py
 import os
 import logging
 import sys
@@ -156,15 +200,16 @@ from langchain_community.utilities import WikipediaAPIWrapper
 
 wikipedia.set_user_agent("ADK-MultiAgentLab/1.0 (student@qwiklabs.net)")
 
-cloud_logging_client = google.cloud.logging.Client()
-cloud_logging_client.setup_logging()
+try:
+    google.cloud.logging.Client().setup_logging()
+except Exception:
+    pass
 
 load_dotenv()
 
-model_name = os.getenv("MODEL")
+model_name = os.getenv("MODEL", "gemini-2.5-flash")
 RETRY_OPTIONS = types.HttpRetryOptions(initial_delay=1, max_delay=3, attempts=30)
 
-# Tools
 def append_to_state(
     tool_context: ToolContext, field: str, response: str
 ) -> dict[str, str]:
@@ -186,7 +231,6 @@ def write_file(
         f.write(content)
     return {"status": "success"}
 
-# Task 6: Parallel Pre-Production Team
 box_office_researcher = Agent(
     name="box_office_researcher",
     model=Gemini(model=model_name, retry_options=RETRY_OPTIONS),
@@ -222,7 +266,6 @@ preproduction_team = ParallelAgent(
     sub_agents=[box_office_researcher, casting_agent]
 )
 
-# Task 5: Critic & Iterative LoopAgent
 critic = Agent(
     name="critic",
     model=Gemini(model=model_name, retry_options=RETRY_OPTIONS),
@@ -318,7 +361,6 @@ writers_room = LoopAgent(
     max_iterations=5,
 )
 
-# File Writer Agent
 file_writer = Agent(
     name="file_writer",
     model=Gemini(model=model_name, retry_options=RETRY_OPTIONS),
@@ -347,7 +389,6 @@ file_writer = Agent(
     tools=[write_file],
 )
 
-# Task 4: Master Sequential Pipeline
 film_concept_team = SequentialAgent(
     name="film_concept_team",
     description="Write a film plot outline and save it as a text file.",
@@ -384,24 +425,42 @@ app = App(
 )
 PYEOF
 
-cd ..
+echo "=== Setup Complete! ==="
+echo "Run Web UI: cd adk_multiagent_systems && adk web --allow_origins \"regex:https://.*\.cloudshell\.dev\" --reload_agents"
+EOF
+chmod +x run_all.sh
 
-echo "=== [GIT SETUP] Generating README.md & .gitignore ==="
-cat << 'GITEOF' > .gitignore
-**/.env
-**/__pycache__/
-**/movie_pitches/
-*.pyc
-GITEOF
-
-cat << 'MDEOF' > README.md
+# 3. Updated README.md with yashwantsingh4115
+cat << 'EOF' > README.md
 # Build Multi-Agent Systems with Google ADK (`adk-multiagent-systems-genai106`)
 
-Complete multi-agent orchestration using **Google Agent Development Kit (ADK)** and **Vertex AI (Gemini)**.
+Complete end-to-end implementation of multi-agent orchestration using **Google Agent Development Kit (ADK)** and **Vertex AI (Gemini)**.
 
-## Step-by-Step Guide (Tasks 1 – 6)
+This project demonstrates how to build modular, stateful, and scalable multi-agent workflows using:
+- **Hierarchical Agent Trees** (`root_agent` -> `sub_agents` & peer-to-peer transfers)
+- **Shared Session State** (`ToolContext` & `{key?}` state templating)
+- **`SequentialAgent`** (linear step-by-step orchestration)
+- **`LoopAgent`** (iterative research, writing, and critique cycles with `exit_loop`)
+- **`ParallelAgent`** (concurrent fan-out and gather report generation)
 
-1. **Task 1 — Environment Setup:** Run `chmod +x run_all.sh && ./run_all.sh` to install `google-adk==1.30.0`, configure `.env` files, and build all agents.
-2. **Task 2 — Hierarchical & Peer Transfers (CLI):**
-   ```bash
-   cd adk_multiagent_systems && adk run parent_and_subagents
+---
+
+## Architecture Overview
+
+```text
+1. parent_and_subagents (Hierarchical Delegation + Session State)
+   └── steering (root_agent)
+       ├── travel_brainstormer (Destination discovery)
+       └── attractions_planner (Itinerary builder + save_attractions_to_state)
+
+2. workflow_agents (Sequential + Loop + Parallel Pipeline)
+   └── greeter (root_agent — captures PROMPT in state)
+       └── film_concept_team (SequentialAgent)
+           ├── writers_room (LoopAgent, max_iterations=5)
+           │   ├── researcher (Wikipedia tool -> state["research"])
+           │   ├── screenwriter (Drafts script -> state["PLOT_OUTLINE"])
+           │   └── critic (Reviews draft -> state["CRITICAL_FEEDBACK"] or exit_loop)
+           ├── preproduction_team (ParallelAgent)
+           │   ├── box_office_researcher (-> state["box_office_report"])
+           │   └── casting_agent (-> state["casting_report"])
+           └── file_writer (Exports final pitch to movie_pitches/*.txt)
