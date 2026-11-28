@@ -36,8 +36,8 @@ This project demonstrates how to build modular, stateful, and scalable multi-age
 
 ## Prerequisites
 
-- A **Google Cloud Project** with the **Vertex AI API** enabled.
-- **Google Cloud Shell** (recommended) or a local terminal with Python 3.10+ and `gcloud` CLI authenticated.
+- A **Google Cloud Project** with the **Vertex AI API** enabled (or a Gemini API key from Google AI Studio).
+- **Google Cloud Shell** (recommended) or a local terminal with Python 3.10+.
 
 ---
 
@@ -46,7 +46,7 @@ This project demonstrates how to build modular, stateful, and scalable multi-age
 ### Task 1: Clone the Repository & Run Automated Setup
 1. Open **Google Cloud Shell** and clone this repository:
    ```bash
-   git clone https://github.com/<YOUR-USERNAME>/adk-multiagent-systems-genai106.git
+   git clone https://github.com/yashwantsingh4115/adk-multiagent-systems-genai106.git
    cd adk-multiagent-systems-genai106
    ```
 2. Make the setup script executable and run it:
@@ -55,6 +55,7 @@ This project demonstrates how to build modular, stateful, and scalable multi-age
    ./run_all.sh
    ```
    **What this script automates:**
+   - Creates the complete `adk_multiagent_systems` project structure and helper utilities.
    - Installs `google-adk[otel-gcp]==1.30.0` and required Python packages.
    - Configures `.env` files with your active `GOOGLE_CLOUD_PROJECT` and `MODEL=gemini-2.5-flash`.
    - Deploys all agent code for Tasks 2 through 6.
@@ -131,4 +132,4 @@ Verify concurrent fan-out/gather execution via `preproduction_team` (`ParallelAg
   ```bash
   adk web --port 8001 --allow_origins "regex:https://.*\.cloudshell\.dev" --reload_agents
   ```
-- **API Quota / 429 Errors:** All agents are configured with `HttpRetryOptions` and `Graceful429Plugin`. If a run stalls, click **+ New Session** and retry.
+- **Running Locally Without Vertex AI:** In both `.env` files, set `GOOGLE_GENAI_USE_VERTEXAI=FALSE` and add `GOOGLE_API_KEY=<your-gemini-api-key>`.
